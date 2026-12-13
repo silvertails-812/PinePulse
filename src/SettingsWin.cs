@@ -105,7 +105,7 @@ namespace PinePulse
             Grid.SetColumn(s, 1); g.Children.Add(s); FrameworkElement r = (FrameworkElement)right; r.VerticalAlignment = VerticalAlignment.Center; r.Margin = new Thickness(10, 0, 0, 0); Grid.SetColumn(r, 2); g.Children.Add(r);
             return g;
         }
-        string MainGpu() { foreach (TileDef t in pw.Sm.Catalog) if (t.Group == "GPU" && t.DefaultOn && t.Id.IndexOf('.') < 0) return t.Id; return "gpu0"; }
+        string MainGpu() { return pw.Sm.MainGpu(); }
         void AddPreset(WrapPanel wp, string name, int glyph, Func<TileDef, bool> pick)
         {
             Border b = Ui.Btn(name, glyph, 0, delegate
@@ -187,7 +187,7 @@ namespace PinePulse
             p.Children.Add(Ui.Box(a));
             p.Children.Add(Ui.Head("PinePulse 자체 부담 (렉 걱정 확인용)"));
             TextBlock self = Ui.T("재는 중…", 12.5, Ui.Text); self.TextWrapping = TextWrapping.Wrap; p.Children.Add(Ui.Box(self));
-            Process me = Process.GetCurrentProcess(); TimeSpan c0 = me.TotalProcessorTime; DateTime t0 = DateTime.Now; int f0 = pw.FrameCount;
+            Process me = Process.GetCurrentProcess(); Win.Closed += delegate { me.Dispose(); }; TimeSpan c0 = me.TotalProcessorTime; DateTime t0 = DateTime.Now; int f0 = pw.FrameCount;
             infoTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             infoTimer.Tick += delegate
             {

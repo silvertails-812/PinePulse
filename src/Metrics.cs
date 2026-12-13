@@ -127,16 +127,26 @@ namespace PinePulse
             FindHelper();
             BuildCatalog(cores);
         }
-        static int CoreIdx(string inst) { int p = inst.LastIndexOf(','); int v; return int.TryParse(p >= 0 ? inst.Substring(p + 1) : inst, out v) ? v : 999; }
-        static bool NetOk(string n) { string l = n.ToLowerInvariant(); return !(l.Contains("isatap") || l.Contains("teredo") || l.Contains("loopback") || l.Contains("pseudo") || l.Contains("6to4") || l.Contains("kernel debug")); }
+        public string MainGpu() { foreach (TileDef t in Catalog) if (t.Group == "GPU" && t.DefaultOn && t.Id.IndexOf('.') < 0) return t.Id; return "gpu0"; }
+        static int CoreIdx(string inst) { int p = inst.LastIndexOf(','); int v, g = 0; if (p > 0) int.TryParse(inst.Substring(0, p), out g); return int.TryParse(p >= 0 ? inst.Substring(p + 1) : inst, out v) ? g * 256 + v : 999999; }   // "그룹,번호" — 프로세서가 64개를 넘으면 그룹이 둘 이상
+        static bool NetOk(string n) { string l = n.ToLowerInvariant(); return !(l.Contains("isatap") || l.Contains("teredo") || l.Contains("loopback") || l.Contains("pseudo") || l.Contains("6to4") || l.Contains("kernel debug")
+            || l.Contains("vethernet") || l.Contains("hyper-v") || l.Contains("virtual") || l.Contains("vmware") || l.Contains("vpn") || l.Contains("wireguard") || l.Contains("tailscale") || l.Contains("tap-windows") || l.Contains("openvpn") || l.Contains("wsl")); }   // 가상·터널 어댑터는 물리 어댑터와 같은 트래픽을 한 번 더 세므로 제외
         static string ShortGpu(string n) { return n.Replace("NVIDIA ", "").Replace("GeForce ", "").Replace("Intel(R) ", "Intel ").Replace("AMD ", "").Replace("Radeon(TM) ", "Radeon ").Replace(" Laptop GPU", "").Replace(" Graphics", ""); }
         static string NetName(string n) { string s = n.Replace("[R]", "").Replace("[TM]", "").Replace("  ", " ").Trim(); if (s.Length > 26) s = s.Substring(0, 25) + "…"; return s; }
 
+        // WMI 질의: 2초 안에 안 끝나면 포기(멈춘 도우미 때문에 샘플러가 얼지 않게), 결과 객체는 바로 해제. each 가 false 를 돌려주면 중단
+        static void Wmi(string ns, string query, Func<System.Management.ManagementObject, bool> each)
+        {
+            System.Management.EnumerationOptions o = new System.Management.EnumerationOptions { Timeout = TimeSpan.FromSeconds(2), ReturnImmediately = true, Rewindable = false };
+            using (System.Management.ManagementObjectSearcher sr = new System.Management.ManagementObjectSearcher(ns, query, o))
+            using (System.Management.ManagementObjectCollection col = sr.Get())
+                foreach (System.Management.ManagementObject mo in col) { bool go; using (mo) go = each(mo); if (!go) break; }
+        }
         void FindHelper()
         {
             foreach (string ns in new[] { @"root\LibreHardwareMonitor", @"root\OpenHardwareMonitor" })
             {
-                try { using (System.Management.ManagementObjectSearcher s = new System.Management.ManagementObjectSearcher(ns, "SELECT Identifier FROM Sensor")) { if (s.Get().Count > 0) { helperNs = ns; HelperFound = true; return; } } } catch { }
+                try { bool found = false; Wmi(ns, "SELECT Identifier FROM Sensor", delegate(System.Management.ManagementObject o) { found = true; return false; }); if (found) { helperNs = ns; HelperFound = true; return; } } catch { }
             }
             HelperFound = false; helperNs = null;
         }
@@ -236,7 +246,7 @@ namespace PinePulse
                     double t0 = Now; Snapshot s = Sample(false); LastCostMs = (Now - t0) * 1000; AvgCostMs = AvgCostMs * 0.95 + LastCostMs * 0.05;
                     Action<Snapshot> h = Sampled; if (h != null) h(s);
                 }
-                catch { }
+                catch (Exception ex) { LogOnce("sample", ex); }
             }
         }
 
@@ -244,6 +254,10 @@ namespace PinePulse
         Dictionary<string, double> tmp = new Dictionary<string, double>(), tmp2 = new Dictionary<string, double>();
         Dictionary<int, long> procCpu = new Dictionary<int, long>();
 
+        // 같은 종류의 오류는 한 번만 error.log 에 남긴다 (조용히 삼키면 원인을 못 찾음)
+        static HashSet<string> logged = new HashSet<string>();
+        static void LogOnce(string tag, Exception ex) { try { if (!logged.Add(tag)) return; Directory.CreateDirectory(Settings.Dir); File.AppendAllText(Path.Combine(Settings.Dir, "error.log"), DateTime.Now + " [" + tag + "] " + ex + "\r\n\r\n"); } catch { } }
+        public volatile HashSet<string> WantLow = new HashSet<string>();     // 진단용: 느린 주기(4초)로만 재는 값 (gpu 사용률·메모리, 프로세스 순위)
         bool W(string id) { return Want.Contains(id); }
         bool WPrefix(string p) { foreach (string s in Want) if (s.StartsWith(p)) return true; return false; }
 
@@ -289,7 +303,16 @@ namespace PinePulse
             V["net.r"] = sr; V["net.s"] = ss;
             for (int i = 0; i < nets.Count; i++) { double a, b; V["net" + i + ".r"] = tmp.TryGetValue(nets[i], out a) ? a : 0; V["net" + i + ".s"] = tmp2.TryGetValue(nets[i], out b) ? b : 0; }
             // GPU (엔진 카운터가 많아서 GPU 타일이 켜져 있을 때만)
-            if (all || WPrefix("gpu")) SampleGpu(s, now);
+            if (all || WPrefix("gpu")) { SampleGpu(s, now); gpuHold = null; }
+            else if (WantLow.Count > 0 && HasGpuLow())
+            {   // 진단만 필요하면 4초에 한 번만 재고, 그 사이에는 마지막 값을 이어 쓴다
+                if (gpuHold == null || now - lastGpuLow >= 4)
+                {
+                    Snapshot t = new Snapshot(); SampleGpu(t, now); lastGpuLow = now; gpuHold = new Dictionary<string, double>();
+                    foreach (KeyValuePair<string, double> kv in t.V) gpuHold[kv.Key] = kv.Value; foreach (KeyValuePair<string, string> kv in t.S) s.S[kv.Key] = kv.Value;
+                }
+                foreach (KeyValuePair<string, double> kv in gpuHold) s.V[kv.Key] = kv.Value;
+            }
             // 느린 것: 2초마다 (온도·전력·배터리·도우미)
             bool slow = all || now - lastSlow >= 1.9;
             if (slow)
@@ -305,7 +328,7 @@ namespace PinePulse
                 if (zones > 0) { q.Arr(cZone, false, tmp); int zi = 0; foreach (double v in tmp.Values) { carry["zone" + zi] = v / 10.0 - 273.15; zi++; } }
                 if (helperNs != null && (all || W("cpu.temp") || W("cpu.power") || W("fan"))) SampleHelper();
                 else if (helperNs == null && now - lastHelperTry > 30 && (W("cpu.temp") || W("cpu.power") || W("fan"))) { lastHelperTry = now; FindHelper(); }
-                if (all || W("top.cpu") || W("top.mem")) SampleProcs(now);
+                if (all || W("top.cpu") || W("top.mem") || ((WantLow.Contains("top.cpu") || WantLow.Contains("top.mem")) && (lastProcT < 0 || now - lastProcT >= 3.9))) SampleProcs(now);
             }
             if (all || now - lastVol >= 10)
             {
@@ -336,14 +359,32 @@ namespace PinePulse
             if (!engKeySlot.TryGetValue(key, out slot))
             {
                 int gi = -1; for (int i = 0; i < gpus.Count; i++) if (key.StartsWith(gpus[i].LuidKey)) gi = i;
+                if (gi < 0 && gpus.Count > 0 && key.StartsWith("luid_")) gpuRelist = true;
                 string ty = n.Substring(e + 9).ToLowerInvariant();
                 int t = ty == "3d" || ty.StartsWith("graphics") ? 0 : ty == "copy" ? 1 : ty.Contains("decode") ? 2 : ty.Contains("encode") ? 3 : ty.StartsWith("compute") || ty.Contains("cuda") ? 4 : 5;
                 slot = slotGpu.Count; slotGpu.Add(gi); slotType.Add(t); engKeySlot[key] = slot; if (slotSum.Length <= slot) Array.Resize(ref slotSum, slotSum.Length * 2);
             }
             return slot;
         }
+        Dictionary<string, double> gpuHold; double lastGpuLow = -99, lastRelist = -99; bool gpuRelist;
+        bool HasGpuLow() { foreach (string k in WantLow) if (k.StartsWith("gpu")) return true; return false; }
+        // 드라이버 업데이트·GPU 재연결로 어댑터 LUID 가 바뀌면 사용률이 0% 로 굳는다 → 목록을 다시 읽어 키만 갱신
+        void RelistGpus(double now)
+        {
+            gpuRelist = false; if (now - lastRelist < 30) return; lastRelist = now;
+            try
+            {
+                List<GpuAdapter> n = Dxgi.List(); if (n.Count != gpus.Count) return; bool changed = false;
+                for (int i = 0; i < n.Count; i++) { if (n[i].Name != gpus[i].Name) return; if (n[i].LuidKey != gpus[i].LuidKey) changed = true; }
+                if (!changed) return;
+                for (int i = 0; i < n.Count; i++) gpus[i].LuidKey = n[i].LuidKey;
+                engKeySlot.Clear(); engSlotOf.Clear(); slotGpu.Clear(); slotType.Clear();
+            }
+            catch (Exception ex) { LogOnce("relist", ex); }
+        }
         void SampleGpu(Snapshot s, double now)
         {
+            if (gpuRelist) RelistGpus(now);
             Stopwatch gw = Stopwatch.StartNew(); gq.Collect(); double tc = gw.Elapsed.TotalMilliseconds;
             if (engAdd == null) engAdd = delegate(string n, double v) { int sl; if (!engSlotOf.TryGetValue(n, out sl)) { sl = EngSlot(n); if (engSlotOf.Count > 20000) engSlotOf.Clear(); engSlotOf[n] = sl; } if (sl >= 0) slotSum[sl] += v; };
             Array.Clear(slotSum, 0, slotSum.Length); gq.Each(cGpuEng, true, engAdd); double tp = gw.Elapsed.TotalMilliseconds;
@@ -370,7 +411,7 @@ namespace PinePulse
         void SampleNvml(int i, double now)
         {
             int j = gpuNv[i]; if (j < 0) return; string g = "gpu" + i;
-            bool want = W(g + ".temp") || W(g + ".power") || W(g + ".clock") || W(g + ".memclock") || W(g + ".fan"); if (!want) return;
+            bool want = W(g + ".temp") || WantLow.Contains(g + ".temp") || W(g + ".power") || W(g + ".clock") || W(g + ".memclock") || W(g + ".fan"); if (!want) return;
             if (!NvmlWakeOk && now > gpuBusyUntil[i]) { foreach (string k in new[] { ".temp", ".power", ".clock", ".memclock", ".fan" }) { carry[g + k] = double.NaN; carryS[g + k + ".d"] = "절전 중 — 깨우지 않음"; } return; }
             carry[g + ".temp"] = Nvml.Temp(j); carry[g + ".power"] = Nvml.PowerW(j); carry[g + ".clock"] = Nvml.Clock(j, 0); carry[g + ".memclock"] = Nvml.Clock(j, 2); carry[g + ".fan"] = Nvml.Fan(j);
             double lim = Nvml.PowerLimitW(j); if (!double.IsNaN(lim)) carryS[g + ".power.d"] = "한도 " + Fmt.Value(lim, Unit.Watt);
@@ -389,13 +430,12 @@ namespace PinePulse
                 lastBatWmi = Now;
                 try
                 {
-                    using (System.Management.ManagementObjectSearcher s = new System.Management.ManagementObjectSearcher(@"root\WMI", "SELECT ChargeRate,DischargeRate,Charging,Discharging FROM BatteryStatus"))
-                        foreach (System.Management.ManagementObject o in s.Get())
-                        {
-                            double ch = Convert.ToDouble(o["ChargeRate"]), dc = Convert.ToDouble(o["DischargeRate"]); double w = ch > 0 ? ch / 1000.0 : -dc / 1000.0;
-                            batRate = w; batRateS = w > 0.05 ? "충전 중" : w < -0.05 ? "방전 중" : "변화 없음";
-                            break;
-                        }
+                    Wmi(@"root\WMI", "SELECT ChargeRate,DischargeRate,Charging,Discharging FROM BatteryStatus", delegate(System.Management.ManagementObject o)
+                    {
+                        double ch = Convert.ToDouble(o["ChargeRate"]), dc = Convert.ToDouble(o["DischargeRate"]); double w = ch > 0 ? ch / 1000.0 : -dc / 1000.0;
+                        batRate = w; batRateS = w > 0.05 ? "충전 중" : w < -0.05 ? "방전 중" : "변화 없음";
+                        return false;
+                    });
                 }
                 catch { }
             }
@@ -407,20 +447,20 @@ namespace PinePulse
             try
             {
                 double cpuT = double.NaN, cpuCoreMax = double.NaN, cpuP = double.NaN, fan = double.NaN; string fanName = null;
-                using (System.Management.ManagementObjectSearcher s = new System.Management.ManagementObjectSearcher(helperNs, "SELECT Name,SensorType,Value,Parent FROM Sensor WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'"))
-                    foreach (System.Management.ManagementObject o in s.Get())
+                Wmi(helperNs, "SELECT Name,SensorType,Value,Parent FROM Sensor WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'", delegate(System.Management.ManagementObject o)
                     {
                         string ty = (string)o["SensorType"], nm = (string)o["Name"] ?? "", par = ((string)o["Parent"] ?? "").ToLowerInvariant(); double v = Convert.ToDouble(o["Value"]);
                         bool cpu = par.Contains("cpu") || par.Contains("intelcpu") || par.Contains("amdcpu");
                         if (ty == "Temperature" && cpu) { if (nm.Contains("Package") || nm.Contains("Tctl") || nm.Contains("Tdie")) cpuT = v; else if (nm.StartsWith("Core") && (double.IsNaN(cpuCoreMax) || v > cpuCoreMax)) cpuCoreMax = v; }
                         else if (ty == "Power" && cpu && nm.Contains("Package")) cpuP = v;
                         else if (ty == "Fan" && v > 0 && (double.IsNaN(fan) || v > fan)) { fan = v; fanName = nm; }
-                    }
+                        return true;
+                    });
                 if (double.IsNaN(cpuT)) cpuT = cpuCoreMax;
                 carry["cpu.temp"] = cpuT; carryS["cpu.temp.d"] = double.IsNaN(cpuCoreMax) ? "패키지" : "가장 뜨거운 코어 " + Fmt.Value(cpuCoreMax, Unit.Temp);
                 carry["cpu.power"] = cpuP; carryS["cpu.power.d"] = "패키지 전력"; carry["fan"] = fan; if (fanName != null) carryS["fan.d"] = fanName;
             }
-            catch { helperNs = null; HelperFound = false; }
+            catch (Exception ex) { LogOnce("helper", ex); helperNs = null; HelperFound = false; }
         }
 
         void SampleProcs(double now)

@@ -9,6 +9,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 // 4.8 대상이라고 알려 줘야 WPF 가 모니터별 DPI 변경(PerMonitorV2)을 따른다 (없으면 옛 동작: 다른 배율 모니터에서 흐림)
+[assembly: System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 // PinePulse — 시작점 + 검증용 명령 (/test, /shot, /ui, /perf, /probe, /makeico)
@@ -23,6 +24,8 @@ namespace PinePulse
         [STAThread]
         static int Main(string[] args)
         {
+            DllGuard.Apply();
+            if (IntPtr.Size != 8) { System.Windows.Forms.MessageBox.Show("PinePulse 는 64비트 Windows 에서만 동작해요.", "PinePulse"); return 1; }          // 프로세스 목록·카운터 구조 오프셋이 64비트 기준                                                  // 무엇보다 먼저: DLL 검색을 System32 로 제한
             for (int i = 0; i < args.Length; i++) { if (!args[i].StartsWith("/")) continue; string k = args[i].Substring(1); string v = (i + 1 < args.Length && !args[i + 1].StartsWith("/")) ? args[++i] : "1"; A[k] = v; }
             if (A.ContainsKey("cfg")) Settings.Dir = Path.GetFullPath(A["cfg"]);
             bool tool = A.ContainsKey("test") || A.ContainsKey("shot") || A.ContainsKey("ui") || A.ContainsKey("perf") || A.ContainsKey("probe") || A.ContainsKey("makeico");
@@ -209,10 +212,18 @@ namespace PinePulse
             ls.Cols = 9; pw.Relayout(true); Check("한 줄 배치", pw.ColsNow == pw.Views.Count, pw.ColsNow + "열");
             ls.Cols = 1; ls.Density = 0; pw.BuildTiles(); pw.Relayout(true); Check("1열 작게: 타일 높이 44", pw.Views.Count > 0 && Math.Abs(pw.Views[0].PrefHeight - 44) < 0.1 && pw.ColsNow == 1, null);
             ls.Tiles.Clear(); pw.BuildTiles(); Check("항목 0개여도 창이 남음", pw.Height >= 60, null);
+            // ── 숨겨 둔 사이 표본이 와도 안 터지고, 다시 보이면 그려짐 ──
+            ls.Tiles = new List<string> { "cpu", "mem" }; pw.BuildTiles(); pw.Hide(); Snapshot hs = sm.SampleOnce(); bool hideOk = true;
+            try { pw.OnSample(hs); pw.OnSample(hs); pw.Show(); pw.OnSample(hs); } catch (Exception ex) { hideOk = false; Console.Error.WriteLine(ex); }
+            Check("숨겼다 다시 보여도 안 터짐", hideOk && pw.IsVisible, null);
             // ── 진단: 가짜 기록을 넣어 규칙이 맞게 반응하는지 ──
             Check("진단: 시스템 프로세스는 끝내기 금지", !Doctor.CanKill("explorer") && !Doctor.CanKill("svchost") && !Doctor.CanKill("MsMpEng") && !Doctor.CanKill("PinePulse") && Doctor.CanKill("chrome"), null);
             Snapshot fs = new Snapshot(); fs.TopCpu = new List<ProcRow> { new ProcRow { Name = "chrome", CpuPct = 70 } }; fs.TopMem = new List<ProcRow> { new ProcRow { Name = "svchost", WorkingSet = 3L << 30 } };
             Check("진단: 임시 폴더 안전 검사", Doctor.SafeTempRoot(Path.GetTempPath()) && !Doctor.SafeTempRoot(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) && !Doctor.SafeTempRoot("C:\\Windows\\Temp") && !Doctor.SafeTempRoot("C:\\"), Path.GetTempPath());
+            Check("진단: 주 GPU 기준으로 키를 정함", Array.IndexOf(Doctor.NeededKeys(sm, true), sm.MainGpu() + ".mem") >= 0 && Array.IndexOf(Doctor.NeededKeys(sm, false), "mem") >= 0, sm.MainGpu());
+            { string mg = sm.MainGpu(); HashSet<string> w0 = sm.Want, l0 = sm.WantLow; sm.Want = new HashSet<string> { "cpu" }; sm.WantLow = new HashSet<string> { "top.cpu", mg, mg + ".mem" };
+              sm.SampleNormal(); Snapshot lo = sm.SampleNormal(); sm.Want = w0; sm.WantLow = l0;
+              Check("진단: 타일이 꺼져 있어도 느린 주기로 GPU·프로세스 값을 얻음", lo.V.ContainsKey(mg) && lo.TopCpu != null && lo.TopCpu.Count > 0, lo.V.ContainsKey(mg) ? "top " + (lo.TopCpu == null ? 0 : lo.TopCpu.Count) : "gpu 없음"); }
             Check("진단: 평온하면 문제 없음", Doctor.Evaluate(pw, fs).Count == 0, null);
             pw.Feed("cpu", 97, 200); pw.Feed("mem", 93, 200);
             List<Issue> iss = Doctor.Evaluate(pw, fs); Issue ic = iss.Find(delegate(Issue x) { return x.Id == "cpu"; }), im = iss.Find(delegate(Issue x) { return x.Id == "mem"; });

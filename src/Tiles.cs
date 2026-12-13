@@ -125,9 +125,9 @@ namespace PinePulse
         {
             double w = ActualWidth, h = ActualHeight; if (w < 10) return;
             bool list = Def.Kind == Kind.ProcCpu || Def.Kind == Kind.ProcMem;
-            if (Density == 0) chart = new Rect(10, h - 13, w - 20, 8);                         // 작게: 아래쪽 얇은 띠
-            else if (list) chart = new Rect(12, 36, w - 24, 0);
-            else if (Density == 2) chart = new Rect(12, Def.Kind == Kind.Cores ? 84 : 80, w - 24, 0);
+            if (Density == 0) chart = new Rect(10, h - 13, Math.Max(1, w - 20), 8);                         // 작게: 아래쪽 얇은 띠
+            else if (list) chart = new Rect(12, 36, Math.Max(1, w - 24), 0);
+            else if (Density == 2) chart = new Rect(12, Def.Kind == Kind.Cores ? 84 : 80, Math.Max(1, w - 24), 0);
             else chart = new Rect(12, 48, w - 24, 0);
             if (Density != 0) chart.Height = Math.Max(10, h - chart.Y - 10);
             int pts = Math.Max(3, host.Points);
@@ -252,7 +252,8 @@ namespace PinePulse
             return scale;
         }
 
-        static Pen DashPen(Color c, double w) { Pen p = new Pen(Draw.Brush(c), w) { LineJoin = PenLineJoin.Round, DashStyle = new DashStyle(new double[] { 2.2, 1.6 }, 0), DashCap = PenLineCap.Flat }; p.Freeze(); return p; }
+        static Dictionary<string, Pen> dashPens = new Dictionary<string, Pen>();
+        static Pen DashPen(Color c, double w) { string key = c.ToString() + w; Pen hit; if (dashPens.TryGetValue(key, out hit)) return hit; if (dashPens.Count > 64) dashPens.Clear(); Pen p = new Pen(Draw.Brush(c), w) { LineJoin = PenLineJoin.Round, DashStyle = new DashStyle(new double[] { 2.2, 1.6 }, 0), DashCap = PenLineCap.Flat }; p.Freeze(); dashPens[key] = p; return p; }
         void Series(DrawingContext dc, Ring a, Ring b, Rect r, double st)
         {
             double max = AxisMax(a, b); Color hue = Hue; bool area = host.St.ChartStyle == 0 || Density == 0; double lw = Density == 0 ? 1.2 : 1.75;
@@ -311,7 +312,7 @@ namespace PinePulse
         // 작게: 코어마다 막대 하나
         void CoreBars(DrawingContext dc)
         {
-            int n = Def.CoreKeys.Length; double gap = 1.5, bw = (chart.Width - gap * (n - 1)) / n; Brush b = Draw.Brush(Hue);
+            int n = Def.CoreKeys.Length; double gap = 1.5, bw = Math.Max(0.5, (chart.Width - gap * (n - 1)) / n); Brush b = Draw.Brush(Hue);
             for (int i = 0; i < n; i++) { double v = host.Hist(Def.CoreKeys[i]).Last(0); if (double.IsNaN(v)) continue; double hh = Math.Max(1, chart.Height * v / 100); dc.DrawRectangle(b, null, new Rect(chart.X + i * (bw + gap), chart.Bottom - hh, bw, hh)); }
         }
         void ProcList(DrawingContext dc)
@@ -440,11 +441,11 @@ namespace PinePulse
         }
         protected override Size ArrangeOverride(Size fin)
         {
-            int n = InternalChildren.Count; if (n == 0) return fin; int c = Math.Max(1, Math.Min(Cols, n)); double tw = Math.Floor((fin.Width - Gap * (c - 1)) / c), y = 0;
+            int n = InternalChildren.Count; if (n == 0) return fin; int c = Math.Max(1, Math.Min(Cols, n)); double tw = Math.Max(1, Math.Floor((fin.Width - Gap * (c - 1)) / c)), y = 0;
             for (int i = 0; i < n; i += c)
             {
                 double row = 0; for (int j = i; j < i + c && j < n; j++) row = Math.Max(row, InternalChildren[j].DesiredSize.Height);
-                int inRow = Math.Min(c, n - i); double rw = inRow == c ? tw : Math.Floor((fin.Width - Gap * (inRow - 1)) / inRow);   // 마지막 줄이 덜 차면 남은 폭을 나눠 가진다
+                int inRow = Math.Min(c, n - i); double rw = inRow == c ? tw : Math.Max(1, Math.Floor((fin.Width - Gap * (inRow - 1)) / inRow));   // 마지막 줄이 덜 차면 남은 폭을 나눠 가진다
                 for (int j = i; j < i + inRow; j++) { double x = (j - i) * (rw + Gap); double ww = j - i == inRow - 1 ? fin.Width - x : rw; InternalChildren[j].Arrange(new Rect(x, y, ww, row)); }
                 y += row + Gap;
             }
@@ -455,6 +456,7 @@ namespace PinePulse
     // 로고: 솔잎 초록 스퀴클 + 흰 맥박 선 (PineDock 로고와 같은 색)
     static class Brand
     {
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
         static BitmapSource logo;
         public static BitmapSource Logo(int px)
         {
@@ -481,7 +483,7 @@ namespace PinePulse
             {
                 BitmapSource src = new TransformedBitmap(Logo(256), new ScaleTransform(32.0 / 256, 32.0 / 256));
                 PngBitmapEncoder e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(src)); MemoryStream ms = new MemoryStream(); e.Save(ms); ms.Position = 0;
-                using (System.Drawing.Bitmap bm = new System.Drawing.Bitmap(ms)) return System.Drawing.Icon.FromHandle(bm.GetHicon());
+                using (System.Drawing.Bitmap bm = new System.Drawing.Bitmap(ms)) { IntPtr hi = bm.GetHicon(); try { return (System.Drawing.Icon)System.Drawing.Icon.FromHandle(hi).Clone(); } finally { DestroyIcon(hi); } }   // 핸들을 복사해 두고 원본은 바로 해제 (누수 방지)
             }
             catch { return System.Drawing.SystemIcons.Application; }
         }

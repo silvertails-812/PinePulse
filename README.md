@@ -15,8 +15,13 @@ PineDock과 같은 톤의 **작은 성능 모니터 창** (Windows). 작업 관�
 서명되지 않은 파일이라 처음 실행할 때 SmartScreen이 경고하면 “추가 정보 → 실행”.
 
 ## 안전
-관리자 권한·커널 드라이버·레지스트리/서비스 변경을 쓰지 않아요. 설정은 `%APPDATA%\PinePulse`에만 저장. ‘시작 시 실행’은 직접 켰을 때만 사용자 영역에 한 줄 등록해요.
-시스템·보안 프로세스는 ‘끝내기’ 대상에서 제외돼요. 자세한 기준은 `docs/요구사항.md`(R31–R33).
+- 관리자 권한·커널 드라이버·서비스 변경을 쓰지 않아요. 설정은 `%APPDATA%\PinePulse`에만 저장해요.
+- 레지스트리는 **‘시작 시 실행’을 직접 켰을 때만**, 내 사용자 영역(HKCU Run)에 한 줄 써요 (기본은 꺼짐).
+- 시스템·보안 프로세스(explorer, svchost, 백신 등)와 Windows 폴더의 프로그램은 ‘끝내기’ 대상에서 제외돼요. 끝내기·임시 파일 정리는 누를 때마다 확인을 받아요.
+- 임시 파일 정리는 `내 프로필\AppData\Local\Temp`가 기본 위치일 때만 동작해요 (정션·OneDrive 등으로 옮겨져 있으면 거부).
+- DLL은 System32에서만 불러와요 (exe 옆의 가짜 DLL을 먼저 읽지 않게).
+- 받은 파일 확인: 릴리스 노트의 SHA-256과 비교하세요 — `Get-FileHash PinePulse.exe`. 서명이 없는 파일이라 SmartScreen 경고가 뜰 수 있어요. 직접 빌드(`build.ps1`)하는 것도 가능해요.
+- 자세한 기준은 `docs/요구사항.md`(R31–R34).
 
 ## 빌드
 `powershell -File build.ps1` (Windows에 있는 .NET Framework csc만 필요). 전체 점검: `powershell -File tools\verify.ps1`.

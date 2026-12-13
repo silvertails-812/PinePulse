@@ -45,9 +45,12 @@ namespace PinePulse
         }
         static bool Has(double v, double th) { return !double.IsNaN(v) && v >= th; }
 
-        public static string[] NeededKeys(Sampler sm)
+        // 진단에 필요한 값. 싼 것(normal)은 평소 주기로, 비싼 것(low: GPU 사용률·메모리, 프로세스 순위)은 4초 주기로만 잰다
+        public static string[] NeededKeys(Sampler sm, bool low)
         {
-            List<string> k = new List<string> { "top.cpu", "top.mem", "cpu", "cpu.mhz", "mem", "disk0", "gpu0", "gpu0.mem", "gpu0.temp", "disk0.temp", "cpu.temp", "bat" };
+            string mg = sm.MainGpu(); List<string> k = new List<string>();
+            if (low) { k.Add("top.cpu"); k.Add("top.mem"); k.Add(mg); k.Add(mg + ".mem"); k.Add(mg + ".temp"); return k.ToArray(); }
+            k.AddRange(new[] { "cpu", "cpu.mhz", "mem", "disk0", "disk0.temp", "cpu.temp", "bat" });
             foreach (TileDef t in sm.Catalog) if (t.Id.StartsWith("vol")) k.Add(t.Id);
             return k.ToArray();
         }
@@ -57,17 +60,34 @@ namespace PinePulse
             if (!CanKill(name)) return null;
             return new Fix { Label = "'" + name + "' 끝내기", Glyph = 0xE711, Danger = true, Run = delegate { KillApp(name); } };
         }
+        // 확인 창이 떠 있는 동안 대상이 끝나고 번호(PID)가 다른 프로그램에 재사용될 수 있으므로,
+        // 목록을 만들 때 (번호, 시작 시각)을 기억해 두고 '예' 를 누른 뒤 둘 다 같은 프로세스만 끝낸다.
+        class Target { public int Pid; public DateTime Start; }
         static void KillApp(string name)
         {
-            Process[] ps = Process.GetProcessesByName(name); int mySession = Process.GetCurrentProcess().SessionId; List<Process> mine = new List<Process>();
-            foreach (Process p in ps) { try { if (p.SessionId == mySession && p.Id != Process.GetCurrentProcess().Id && !InWindowsDir(p)) mine.Add(p); } catch { } }
-            if (mine.Count == 0) { MessageBox.Show("이미 꺼져 있거나 끝낼 수 없는 앱이에요.", "PinePulse", MessageBoxButton.OK, MessageBoxImage.Information); return; }
-            if (MessageBox.Show("'" + name + "' (" + mine.Count + "개 프로세스)을(를) 끝낼까요?\n\n저장하지 않은 작업은 사라질 수 있어요.", "PinePulse — 앱 끝내기", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;   // 기본 선택은 '아니요' 
-            int fail = 0; foreach (Process p in mine) { try { p.Kill(); } catch { fail++; } }
+            List<Target> list = new List<Target>(); int mySession, myPid; using (Process me = Process.GetCurrentProcess()) { mySession = me.SessionId; myPid = me.Id; }
+            Process[] ps = Process.GetProcessesByName(name);
+            foreach (Process p in ps) { try { if (p.SessionId == mySession && p.Id != myPid && p.SessionId != 0 && !InWindowsDir(p)) list.Add(new Target { Pid = p.Id, Start = p.StartTime }); } catch { } finally { p.Dispose(); } }
+            if (list.Count == 0) { MessageBox.Show("이미 꺼져 있거나 끝낼 수 없는 앱이에요.", "PinePulse", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            if (MessageBox.Show("'" + name + "' (" + list.Count + "개 프로세스)을(를) 끝낼까요?\n\n저장하지 않은 작업은 사라질 수 있어요.", "PinePulse — 앱 끝내기", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;   // 기본 선택은 '아니요'
+            int fail = 0;
+            foreach (Target t in list)
+            {
+                try
+                {
+                    using (Process p = Process.GetProcessById(t.Pid))
+                    {
+                        if (p.StartTime != t.Start || !string.Equals(p.ProcessName, name, StringComparison.OrdinalIgnoreCase) || InWindowsDir(p)) continue;   // 그 사이 다른 프로그램이 된 번호는 건드리지 않음
+                        p.Kill();
+                    }
+                }
+                catch (ArgumentException) { }                   // 이미 끝남
+                catch { fail++; }
+            }
             if (fail > 0) MessageBox.Show(fail + "개는 끝내지 못했어요 (권한이 필요한 앱일 수 있어요). 관리자 권한은 쓰지 않아요.", "PinePulse", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         static Fix OpenFix(string label, int glyph, string uri) { return new Fix { Label = label, Glyph = glyph, Run = delegate { try { Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); } catch { } } }; }
-        static Fix TaskMgr() { return new Fix { Label = "작업 관리자 열기", Glyph = 0xE9D9, Run = delegate { try { Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true }); } catch { } } }; }
+        static Fix TaskMgr() { return new Fix { Label = "작업 관리자 열기", Glyph = 0xE9D9, Run = delegate { try { Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskmgr.exe")) { UseShellExecute = true }); } catch { } } }; }
 
         // 내 임시 폴더에서 하루 넘은 파일만 지운다. 안전장치: 폴더가 "내 프로필 아래의 Temp" 일 때만 동작,
         // 바로가기·정션(ReparsePoint)은 따라가지 않음, 읽기 전용·쓰는 중인 파일은 건너뜀, 폴더 자체는 지우지 않음
@@ -76,7 +96,11 @@ namespace PinePulse
             try
             {
                 string d = Path.GetFullPath(dir).TrimEnd('\\'), prof = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
-                return d.StartsWith(prof + "\\", StringComparison.OrdinalIgnoreCase) && string.Equals(Path.GetFileName(d), "Temp", StringComparison.OrdinalIgnoreCase) && d.Length > prof.Length + 6;
+                string want = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp");
+                if (!string.Equals(d, want, StringComparison.OrdinalIgnoreCase)) return false;                       // 기본 위치(내 프로필\AppData\Local\Temp)만 허용. TEMP 를 OneDrive 등으로 돌려 둔 경우는 거부
+                for (DirectoryInfo di = new DirectoryInfo(d); di != null && di.FullName.TrimEnd('\\').Length > prof.Length; di = di.Parent)
+                    if (di.Exists && (di.Attributes & FileAttributes.ReparsePoint) != 0) return false;                // Temp 나 그 위 폴더가 정션·링크면 거부 (다른 드라이브로 옮긴 경우)
+                return d.StartsWith(prof + "\\", StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }
@@ -91,8 +115,12 @@ namespace PinePulse
             string dir = Path.GetTempPath();
             if (!SafeTempRoot(dir)) { MessageBox.Show("임시 폴더 위치가 평소와 달라서(" + dir + ") 안전을 위해 정리하지 않았어요.", "PinePulse", MessageBoxButton.OK, MessageBoxImage.Information); return; }
             if (MessageBox.Show("내 임시 폴더(" + dir + ")에서 하루 넘은 파일을 지울까요?\n쓰는 중인 파일과 읽기 전용 파일은 건드리지 않아요.", "PinePulse — 임시 파일 정리", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-            long freed = 0; int n = 0; CleanTempDir(dir, DateTime.Now.AddDays(-1), ref freed, ref n, 0);
-            MessageBox.Show(n + "개 파일, " + Fmt.Bytes(freed) + " 을(를) 정리했어요.", "PinePulse — 임시 파일 정리", MessageBoxButton.OK, MessageBoxImage.Information);
+            Dispatcher ui = Dispatcher.CurrentDispatcher;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate                                                       // 오래 걸려도 창이 멈추지 않게 따로 돌린다
+            {
+                long freed = 0; int n = 0; CleanTempDir(dir, DateTime.Now.AddDays(-1), ref freed, ref n, 0);
+                ui.BeginInvoke(new Action(delegate { MessageBox.Show(n + "개 파일, " + Fmt.Bytes(freed) + " 을(를) 정리했어요.", "PinePulse — 임시 파일 정리", MessageBoxButton.OK, MessageBoxImage.Information); }));
+            });
         }
 
         static string Top(List<ProcRow> l, bool mem)
@@ -103,8 +131,8 @@ namespace PinePulse
 
         public static List<Issue> Evaluate(PulseWindow h, Snapshot s)
         {
-            List<Issue> res = new List<Issue>(); if (s == null) return res; Sampler sm = h.Sm;
-            double cpu = Avg(h, "cpu", 30), mem = Avg(h, "mem", 20), disk = Avg(h, "disk0", 30), gmem = Avg(h, "gpu0.mem", 20), gpu = Avg(h, "gpu0", 20), mhz = Avg(h, "cpu.mhz", 20);
+            List<Issue> res = new List<Issue>(); if (s == null) return res; Sampler sm = h.Sm; string mg = sm.MainGpu();
+            double cpu = Avg(h, "cpu", 30), mem = Avg(h, "mem", 20), disk = Avg(h, "disk0", 30), gmem = Avg(h, mg + ".mem", 20), gpu = Avg(h, mg, 20), mhz = Avg(h, "cpu.mhz", 20);
             ProcRow tc = s.TopCpu != null && s.TopCpu.Count > 0 ? s.TopCpu[0] : null, tm = s.TopMem != null && s.TopMem.Count > 0 ? s.TopMem[0] : null;
 
             if (Has(cpu, 85))
@@ -136,11 +164,11 @@ namespace PinePulse
                 i.Fixes.Add(new Fix { Label = "내 임시 파일 정리", Glyph = 0xE74D, Run = CleanTemp }); i.Fixes.Add(OpenFix("저장소 설정 열기", 0xEDA2, "ms-settings:storagesense")); res.Add(i);
             }
             // 온도
-            string[][] temps = { new[] { "gpu0.temp", "그래픽카드" }, new[] { "disk0.temp", "디스크" }, new[] { "cpu.temp", "CPU" } };
+            string[][] temps = { new[] { mg + ".temp", "그래픽카드" }, new[] { "disk0.temp", "디스크" }, new[] { "cpu.temp", "CPU" } };
             foreach (string[] tp in temps)
             {
                 TileDef t = null; foreach (TileDef x in sm.Catalog) if (x.Id == tp[0]) t = x; if (t == null || double.IsNaN(t.Warn)) continue;
-                double v = Avg(h, tp[0], 10); if (!Has(v, t.Warn)) continue; bool load = tp[0] == "gpu0.temp" ? Has(gpu, 50) : tp[0] == "cpu.temp" ? Has(cpu, 60) : Has(disk, 50);
+                double v = Avg(h, tp[0], 10); if (!Has(v, t.Warn)) continue; bool load = tp[0] == mg + ".temp" ? Has(gpu, 50) : tp[0] == "cpu.temp" ? Has(cpu, 60) : Has(disk, 50);
                 Issue i = new Issue { Id = tp[0], Level = !double.IsNaN(t.Crit) && v >= t.Crit ? 2 : 1, Title = tp[1] + " 온도가 높아요 (" + Fmt.Value(v, Unit.Temp) + ")" };
                 i.Cause = load ? "일을 많이 하는 중이라 뜨거워요 (정상 범위일 수 있어요)." : "일을 많이 하지 않는데도 뜨거워요 — 통풍·먼지·주변 온도 문제일 가능성이 커요.";
                 i.Advice = "노트북은 받침대로 바닥을 띄우고, 통풍구 먼지를 털고, 전원 모드를 '균형'으로 낮춰 보세요. 계속 위험 온도면 작업을 멈추고 식히세요 (자동 보호가 꺼지기 전에).";
@@ -179,7 +207,7 @@ namespace PinePulse
         string sig;
         void Refresh()
         {
-            List<Issue> l = pw.Issues; string s = ""; foreach (Issue i in l) s += i.Id + i.Level + i.Cause + "|"; if (s == sig) return; sig = s;     // 바뀐 게 없으면 다시 그리지 않음 (버튼 누르는 중 사라짐 방지)
+            List<Issue> l = pw.Issues; string s = ""; foreach (Issue i in l) s += i.Id + i.Level + i.Title + i.Cause + "|"; if (s == sig) return; sig = s;     // 바뀐 게 없으면 다시 그리지 않음 (버튼 누르는 중 사라짐 방지)
             list.Children.Clear();
             if (!pw.St_.Doctor) { list.Children.Add(Ui.T("진단이 꺼져 있어요. 설정 → 동작에서 켤 수 있어요.", 13, Ui.Sub)); return; }
             if (l.Count == 0)

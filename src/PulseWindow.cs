@@ -50,7 +50,7 @@ namespace PinePulse
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (e.ChangedButton == MouseButton.Left && !tool) { try { DragMove(); } catch { } SnapToEdges(); SaveSoon(); } };
             MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; ShowMenu(TileAt(e.OriginalSource as DependencyObject), false); };
             SizeChanged += delegate(object s, SizeChangedEventArgs e) { if (e.WidthChanged) Relayout(false); };
-            IsVisibleChanged += delegate { UpdateLoop(); }; StateChanged += delegate { UpdateLoop(); };
+            IsVisibleChanged += delegate { UpdateLoop(); ResumeDraw(); }; StateChanged += delegate { UpdateLoop(); ResumeDraw(); };
             SourceInitialized += delegate
             {
                 IntPtr h = new WindowInteropHelper(this).Handle; Win.SetWindowLong(h, Win.GWL_EXSTYLE, Win.GetWindowLong(h, Win.GWL_EXSTYLE) | Win.WS_EX_TOOLWINDOW);
@@ -118,8 +118,9 @@ namespace PinePulse
         {
             grid.Children.Clear(); views.Clear(); HashSet<string> want = new HashSet<string>();
             foreach (string id in St_.Tiles) { TileDef d; if (!defs.TryGetValue(id, out d)) continue; want.Add(id); TileView v = new TileView(d, this) { PrefHeight = TileView.HeightFor(d, St_.Density) }; views.Add(v); grid.Children.Add(v); }
-            if (St_.Doctor && !tool) foreach (string k in Doctor.NeededKeys(Sm)) want.Add(k);        // 진단에 필요한 값은 타일을 꺼 두어도 잰다
-            Sm.Want = want; Relayout(true);
+            HashSet<string> low = new HashSet<string>();
+            if (St_.Doctor && !tool) { foreach (string k in Doctor.NeededKeys(Sm, false)) want.Add(k); foreach (string k in Doctor.NeededKeys(Sm, true)) if (!want.Contains(k)) low.Add(k); }   // 진단에 필요한 값은 타일을 꺼 두어도 잰다 (비싼 것은 4초 주기)
+            Sm.WantLow = low; Sm.Want = want; Relayout(true);
         }
         public void ResizeHistory()
         {
@@ -154,11 +155,14 @@ namespace PinePulse
 
         // ───────── 표본 도착 (UI 스레드) ─────────
         public void Feed(string key, double v, int n) { Ring r; if (!hist.TryGetValue(key, out r)) { r = new Ring(Math.Max(n + 4, Points + 4)); hist[key] = r; } for (int i = 0; i < n; i++) r.Add(v); }   // 시험용
+        bool drawStale;
+        void ResumeDraw() { if (drawStale && IsVisible && WindowState != WindowState.Minimized) { drawStale = false; foreach (TileView v in views) { v.RenderAll(); v.Frame(frac, true); } } }
         public void OnSample(Snapshot s)
         {
             int cap = Points + 4;
             foreach (KeyValuePair<string, double> kv in s.V) { Ring r; if (!hist.TryGetValue(kv.Key, out r)) { r = new Ring(cap); hist[kv.Key] = r; } r.Add(kv.Value); }
             last = s; lastArrive = clock.Elapsed.TotalSeconds; frac = St_.Smooth == 0 ? 1 : 0;
+            if (!IsVisible || WindowState == WindowState.Minimized) { drawStale = true; UpdateLoop(); return; }          // 숨겨져 있으면 값만 쌓고 그리지 않는다 (CPU·배터리 절약)
             foreach (TileView v in views) { v.OnSample(); v.Frame(frac, true); }
             UpdateLoop();
         }
@@ -312,11 +316,11 @@ namespace PinePulse
             MenuItem hd = Ui.MI("제목 막대", 0, delegate { St_.Header = !St_.Header; PaintHeader(); Relayout(false); St_.Save(); }); hd.IsCheckable = true; hd.IsChecked = St_.Header; m.Items.Add(hd);
             m.Items.Add(new Separator());
             m.Items.Add(Ui.MI(IsVisible ? "숨기기 (Ctrl+Alt+P)" : "보이기 (Ctrl+Alt+P)", IsVisible ? 0xED1A : 0xE7B3, delegate { ToggleShow(); }));
-            m.Items.Add(Ui.MI("작업 관리자 열기", 0xE9D9, delegate { try { Process.Start("taskmgr.exe", "/7 /startup"); } catch { try { Process.Start("taskmgr.exe"); } catch { } } }));
+            m.Items.Add(Ui.MI("작업 관리자 열기", 0xE9D9, delegate { try { Process.Start(System.IO.Path.Combine(Environment.SystemDirectory, "taskmgr.exe"), "/7 /startup"); } catch { try { Process.Start(System.IO.Path.Combine(Environment.SystemDirectory, "taskmgr.exe")); } catch { } } }));
             m.Items.Add(Ui.MI("설정…", 0xE713, delegate { SettingsWin.Open(this, 1); }));
             m.Items.Add(Ui.MI("끝내기", 0xE7E8, delegate { Quit(); }));
             if (St_.Doctor) m.Items.Add(Ui.MI(Issues.Count == 0 ? "문제 진단 (문제 없음)" : "문제 진단 (" + Issues.Count + "건)", 0xE9D9, delegate { DoctorWin.Open(this); }));
-            if (fromTray) { m.Placement = System.Windows.Controls.Primitives.PlacementMode.AbsolutePoint; System.Drawing.Point p = System.Windows.Forms.Control.MousePosition; double k = DpiX; m.HorizontalOffset = p.X / k; m.VerticalOffset = p.Y / k; }
+            if (fromTray) m.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;       // 모니터마다 배율이 달라도 마우스 위치에 맞게 뜸
             m.IsOpen = true;
         }
         void MakeTray()

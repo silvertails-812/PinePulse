@@ -75,6 +75,12 @@ namespace PinePulse
     }
 
     // ───────── NVIDIA GPU (nvml.dll: 드라이버와 함께 설치됨) ─────────
+    // DLL 은 System32 에서만 찾는다 (실행 파일이 있는 폴더·현재 폴더의 가짜 DLL 을 먼저 불러오지 않게)
+    static class DllGuard
+    {
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetDefaultDllDirectories(uint flags);
+        public static void Apply() { try { SetDefaultDllDirectories(0x800); } catch { } }      // LOAD_LIBRARY_SEARCH_SYSTEM32
+    }
     static class Nvml
     {
         [DllImport("nvml.dll")] static extern int nvmlInit_v2();
@@ -88,10 +94,13 @@ namespace PinePulse
         [DllImport("nvml.dll")] static extern int nvmlDeviceGetClockInfo(IntPtr d, int type, out uint mhz);
         [DllImport("nvml.dll")] static extern int nvmlDeviceGetMaxClockInfo(IntPtr d, int type, out uint mhz);
         public static bool Ok; public static List<IntPtr> Dev = new List<IntPtr>(); public static List<string> Names = new List<string>();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string path);
         public static void Init()
         {
             try
             {
+                // 옛 드라이버는 nvml.dll 을 NVSMI 폴더에만 둔다 → 전체 경로로 미리 올려 둔다 (이름만으로 찾으면 exe 폴더의 가짜 DLL 위험)
+                try { string nv = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"NVIDIA Corporation\NVSMI\nvml.dll"); if (System.IO.File.Exists(nv)) LoadLibraryW(nv); } catch { }
                 if (nvmlInit_v2() != 0) return; uint n; if (nvmlDeviceGetCount_v2(out n) != 0) return;
                 for (uint i = 0; i < n; i++) { IntPtr d; if (nvmlDeviceGetHandleByIndex_v2(i, out d) != 0) continue; StringBuilder sb = new StringBuilder(96); nvmlDeviceGetName(d, sb, 96); Dev.Add(d); Names.Add(sb.ToString()); }
                 Ok = Dev.Count > 0;
@@ -135,7 +144,7 @@ namespace PinePulse
                 Guid g = typeof(IDXGIFactory1).GUID; object o; if (CreateDXGIFactory1(ref g, out o) != 0) return l; IDXGIFactory1 f = (IDXGIFactory1)o;
                 for (uint i = 0; i < 16; i++)
                 {
-                    IDXGIAdapter1 a; if (f.EnumAdapters1(i, out a) != 0) break; DESC1 d; if (a.GetDesc1(out d) != 0) continue;
+                    IDXGIAdapter1 a; if (f.EnumAdapters1(i, out a) != 0) break; DESC1 d; if (a.GetDesc1(out d) != 0) { try { Marshal.ReleaseComObject(a); } catch { } continue; }
                     GpuAdapter x = new GpuAdapter { Name = d.Description.Trim(), DedicatedBytes = (long)d.Dedicated.ToUInt64(), SharedBytes = (long)d.Shared.ToUInt64(), Software = (d.Flags & 2) != 0 };
                     x.Luid = ((long)d.LuidHigh << 32) | d.LuidLow; x.LuidKey = string.Format("luid_0x{0:X8}_0x{1:X8}", (uint)d.LuidHigh, d.LuidLow).ToLowerInvariant();
                     bool dup = false; foreach (GpuAdapter y in l) if (y.Luid == x.Luid) dup = true;
